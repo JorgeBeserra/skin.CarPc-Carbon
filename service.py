@@ -20,6 +20,7 @@ from lib.ReverseGearManager import ReverseGearManager
 from lib.can_parser import CANParser
 from lib.night_mode import NightMode, lighting_from_byte
 from lib.door_status import DOOR_BITS, DoorDebouncer, decode_doors
+from lib.power_events import PowerEvents
 from lib.PlaybackResumer import PlaybackResumer
 
 serial_conn = None
@@ -168,10 +169,9 @@ def parse_can_message(raw_data):
     try:
         xbmc.log(f"Debug CAN: {str(raw_data)}", xbmc.LOGINFO)
         
-        # Bugs
-        #if raw_data == "ShutdownForInactivity":
-        #    xbmc.log("Kodi: Desligando o sistema após inatividade", xbmc.LOGINFO)
-        #    mostrar_dialogo_desligamento()
+        # Desligamento por inatividade do CAN (lib/power_events.py)
+        if power_events.handle(raw_data):
+            return
 
         # Verifica se é uma mensagem de ADC
         if "ADC Click:" in raw_data:
@@ -955,6 +955,24 @@ def serial_pause_requested(home):
     return until > time.time()
 
 
+def keep_serial_lines(ser):
+    """Nao derruba DTR/RTS quando a porta fecha (inclusive ao desligar o Raspberry).
+
+    Na placa do ESP32, DTR/RTS vao para o reset (EN) e para o modo de gravacao (IO0).
+    Se as linhas mudam quando a porta fecha, o ESP32 pode reiniciar em modo de gravacao,
+    parar o firmware e deixar o rele do Raspberry ligado.
+    """
+    try:
+        import termios
+        fd = ser.fileno()
+        attrs = termios.tcgetattr(fd)
+        if attrs[2] & termios.HUPCL:
+            attrs[2] &= ~termios.HUPCL
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    except Exception as e:
+        xbmc.log(f"Serial: nao consegui desligar o HUPCL: {e}", xbmc.LOGWARNING)
+
+
 def serial_worker():
     """Thread para comunicação serial com otimizações"""
     global serial_conn
@@ -986,6 +1004,7 @@ def serial_worker():
 
             if not ser:
                 ser = serial.Serial(**config)
+                keep_serial_lines(ser)
                 with serial_lock:
                     serial_conn = ser
                 xbmc.log(f"Conexão serial iniciada em {config['port']}", xbmc.LOGINFO)
@@ -1031,6 +1050,17 @@ def enviar_serial(cmd):
                 return False
     xbmc.log("Serial não conectada para envio", xbmc.LOGERROR)
     return False
+
+
+def _power_notify(title, message):
+    xbmcgui.Dialog().notification(title, message, xbmcgui.NOTIFICATION_INFO, 8000)
+
+
+# O ESP32 pede o desligamento quando o CAN fica parado; o rele (Raspberry +
+# amplificador) e cortado depois que o sistema desliga e religado quando o CAN volta.
+power_events = PowerEvents(send=enviar_serial, notify=_power_notify,
+                           power_down=lambda: xbmc.executebuiltin("Powerdown"),
+                           log=lambda msg: xbmc.log(msg, xbmc.LOGINFO))
 
 # Controle do alerta de porta (xml/custom_DoorAlert_1152.xml)
 DOOR_ALERT_WINDOW = 1152
